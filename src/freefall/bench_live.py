@@ -152,10 +152,26 @@ def decision_cost(counter: dict) -> float:
     return (counter["calls"] * 300 + counter["images"] * 1600) * 0.10 / 1e6
 
 
+_TERMINATE_TIMEOUT_S = 2.0
+
+
 async def _run_exec(*args: str, check: bool = False) -> None:
     """Run a short subprocess without blocking the asyncio event loop."""
     proc = await asyncio.create_subprocess_exec(*args)
-    rc = await proc.wait()
+    try:
+        rc = await proc.wait()
+    except BaseException:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                async with asyncio.timeout(_TERMINATE_TIMEOUT_S):
+                    await proc.wait()
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+        raise
     if check and rc != 0:
         raise subprocess.CalledProcessError(rc, args)
 

@@ -343,3 +343,79 @@ def test_fixture_up_runs_async_subprocesses_and_checks_open(monkeypatch, tmp_pat
     monkeypatch.setattr(bench_live.asyncio, "create_subprocess_exec", failing_open)
     with pytest.raises(bench_live.subprocess.CalledProcessError):
         asyncio.run(bench.fixture_up())
+
+
+class HangingProcess:
+    def __init__(self, *, exit_on_terminate: bool = True):
+        self.returncode = None
+        self.exit_on_terminate = exit_on_terminate
+        self.terminated = False
+        self.killed = False
+        self.wait_completed = False
+        self.waiting = asyncio.Event()
+        self._done = asyncio.Event()
+
+    def terminate(self):
+        self.terminated = True
+        if self.exit_on_terminate:
+            self.returncode = -15
+            self._done.set()
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        self._done.set()
+
+    async def wait(self):
+        self.waiting.set()
+        await self._done.wait()
+        self.wait_completed = True
+        return self.returncode
+
+
+@pytest.mark.parametrize("target", ["pkill", "open"])
+def test_fixture_up_cancels_and_waits_for_running_child(monkeypatch, tmp_path, target):
+    hanging = HangingProcess()
+    calls = []
+
+    async def fake_exec(*args, **_kwargs):
+        calls.append(args[0])
+        if args[0] == target:
+            return hanging
+        return StubProcess()
+
+    monkeypatch.setattr(bench_live.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(bench_live.asyncio, "sleep", AsyncMock())
+    bench = make_bench(tmp_path)
+    monkeypatch.setattr(bench, "read_label", AsyncMock(return_value="Nothing opened"))
+
+    async def run():
+        task = asyncio.create_task(bench.fixture_up())
+        await asyncio.wait_for(hanging.waiting.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert hanging.terminated and not hanging.killed and hanging.wait_completed
+    assert calls == (["pkill"] if target == "pkill" else ["pkill", "open"])
+
+
+def test_run_exec_escalates_to_kill_when_terminate_times_out(monkeypatch):
+    hanging = HangingProcess(exit_on_terminate=False)
+
+    async def fake_exec(*_args, **_kwargs):
+        return hanging
+
+    monkeypatch.setattr(bench_live.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(bench_live, "_TERMINATE_TIMEOUT_S", 0.01)
+
+    async def run():
+        task = asyncio.create_task(bench_live._run_exec("open", "FixtureApp"))
+        await asyncio.wait_for(hanging.waiting.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert hanging.terminated and hanging.killed and hanging.wait_completed
