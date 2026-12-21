@@ -6,6 +6,8 @@ random per-run token go to ~/.freefall/control-<port>.json, protected by the
 user profile's ACLs, and every request must carry that token.
 """
 
+from __future__ import annotations
+
 import asyncio
 import functools
 import hashlib
@@ -243,6 +245,9 @@ class _WindowsControl:
         return False
 
 
+_WINDOWS_PUBLISH_LOCK = threading.Lock()
+
+
 def _unlink_if_token(path: Path, token: str) -> None:
     """Remove `path` only if it still holds the endpoint for `token`."""
     try:
@@ -267,22 +272,25 @@ def _write_windows_endpoint(
         tmp = Path(name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"port": port, "token": token}))
-        if state is not None and state_lock is not None:
-            with state_lock:
-                if state[0] == "aborted":
-                    tmp.unlink(missing_ok=True)
-                    return
-        os.replace(tmp, path)
-        tmp = None
-        if state is not None and state_lock is not None:
-            with state_lock:
-                if state[0] == "aborted":
-                    do_unlink = True
-                else:
-                    state[0] = "published"
-                    do_unlink = False
-            if do_unlink:
-                _unlink_if_token(path, token)
+        # Serialize publish + abort cleanup across writers so a cancelled writer
+        # finishing os.replace can never overwrite or unlink a newer listener's file.
+        with _WINDOWS_PUBLISH_LOCK:
+            if state is not None and state_lock is not None:
+                with state_lock:
+                    if state[0] == "aborted":
+                        tmp.unlink(missing_ok=True)
+                        return
+            os.replace(tmp, path)
+            tmp = None
+            if state is not None and state_lock is not None:
+                with state_lock:
+                    if state[0] == "aborted":
+                        do_unlink = True
+                    else:
+                        state[0] = "published"
+                        do_unlink = False
+                if do_unlink:
+                    _unlink_if_token(path, token)
     except BaseException:
         if tmp is not None:
             tmp.unlink(missing_ok=True)

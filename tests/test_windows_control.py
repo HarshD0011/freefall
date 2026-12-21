@@ -226,6 +226,73 @@ def test_control_port_cancellation_keeps_newer_listener_endpoint(monkeypatch, tm
     asyncio.run(run())
 
 
+def test_control_port_cancellation_inside_replace_serializes_newer_listener(monkeypatch, tmp_path):
+    a_entered = threading.Event()
+    a_release = threading.Event()
+    a_finished = threading.Event()
+    b_wrote = threading.Event()
+    first = FakeListener(port=11111)
+    second = FakeListener(port=22222)
+    listeners = iter([first, second])
+    real_write = server._write_windows_endpoint
+    real_replace = server.os.replace
+    real_dumps = server.json.dumps
+    first_paused = False
+
+    async def fake_start_server(*_args, **_kwargs):
+        return next(listeners)
+
+    def tracked_dumps(obj):
+        if obj.get("port") == 22222:
+            b_wrote.set()
+        return real_dumps(obj)
+
+    def paused_replace(src, dst):
+        nonlocal first_paused
+        if not first_paused:
+            first_paused = True
+            a_entered.set()
+            a_release.wait(timeout=5)
+        return real_replace(src, dst)
+
+    def tracked_write(path, port, token, *args, **kwargs):
+        try:
+            return real_write(path, port, token, *args, **kwargs)
+        finally:
+            if port == 11111:
+                a_finished.set()
+
+    monkeypatch.setattr(server.asyncio, "start_server", fake_start_server)
+    monkeypatch.setattr(server.json, "dumps", tracked_dumps)
+    monkeypatch.setattr(server.os, "replace", paused_replace)
+    monkeypatch.setattr(server, "_write_windows_endpoint", tracked_write)
+
+    async def run():
+        path = tmp_path / "control-1.json"
+        task_a = asyncio.create_task(server._start_windows_control(server.Hub(Config()), path))
+        assert await asyncio.to_thread(a_entered.wait, 5)
+        task_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_a
+        assert first.closed and first.waited
+
+        task_b = asyncio.create_task(server._start_windows_control(server.Hub(Config()), path))
+        assert await asyncio.to_thread(b_wrote.wait, 5)
+        await asyncio.sleep(0)
+        assert not task_b.done()
+
+        a_release.set()
+        assert await asyncio.to_thread(a_finished.wait, 5)
+        control_b = await asyncio.wait_for(task_b, 5)
+        assert json.loads(path.read_text(encoding="utf-8"))["port"] == 22222
+        assert [p.name for p in tmp_path.iterdir()] == [path.name]
+        async with control_b:
+            pass
+        assert not path.exists()
+
+    asyncio.run(run())
+
+
 def test_unlink_if_token_only_removes_matching_endpoint(tmp_path):
     path = tmp_path / "control-1.json"
     path.write_text(json.dumps({"port": 2, "token": "newer"}), encoding="utf-8")

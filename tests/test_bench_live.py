@@ -350,6 +350,7 @@ class HangingProcess:
         self.returncode = None
         self.exit_on_terminate = exit_on_terminate
         self.terminated = False
+        self.terminated_event = asyncio.Event()
         self.killed = False
         self.wait_completed = False
         self.waiting = asyncio.Event()
@@ -357,6 +358,7 @@ class HangingProcess:
 
     def terminate(self):
         self.terminated = True
+        self.terminated_event.set()
         if self.exit_on_terminate:
             self.returncode = -15
             self._done.set()
@@ -413,6 +415,27 @@ def test_run_exec_escalates_to_kill_when_terminate_times_out(monkeypatch):
     async def run():
         task = asyncio.create_task(bench_live._run_exec("open", "FixtureApp"))
         await asyncio.wait_for(hanging.waiting.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert hanging.terminated and hanging.killed and hanging.wait_completed
+
+
+def test_run_exec_kills_and_reaps_on_second_cancel_during_cleanup(monkeypatch):
+    hanging = HangingProcess(exit_on_terminate=False)
+
+    async def fake_exec(*_args, **_kwargs):
+        return hanging
+
+    monkeypatch.setattr(bench_live.asyncio, "create_subprocess_exec", fake_exec)
+
+    async def run():
+        task = asyncio.create_task(bench_live._run_exec("open", "FixtureApp"))
+        await asyncio.wait_for(hanging.waiting.wait(), 2)
+        task.cancel()
+        await asyncio.wait_for(hanging.terminated_event.wait(), 2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

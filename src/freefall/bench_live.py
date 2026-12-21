@@ -155,22 +155,41 @@ def decision_cost(counter: dict) -> float:
 _TERMINATE_TIMEOUT_S = 2.0
 
 
+async def _reap_exec(proc) -> None:
+    """Terminate `proc`, escalating to kill on timeout or another cancel."""
+    if proc.returncode is not None:
+        return
+    cancelled: asyncio.CancelledError | None = None
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        async with asyncio.timeout(_TERMINATE_TIMEOUT_S):
+            await proc.wait()
+        return
+    except TimeoutError:
+        pass
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    if proc.returncode is None:
+        with suppress(ProcessLookupError):
+            proc.kill()
+    wait_task = asyncio.create_task(proc.wait())
+    while not wait_task.done():
+        try:
+            await asyncio.shield(wait_task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
 async def _run_exec(*args: str, check: bool = False) -> None:
     """Run a short subprocess without blocking the asyncio event loop."""
     proc = await asyncio.create_subprocess_exec(*args)
     try:
         rc = await proc.wait()
     except BaseException:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                async with asyncio.timeout(_TERMINATE_TIMEOUT_S):
-                    await proc.wait()
-            except TimeoutError:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
+        await _reap_exec(proc)
         raise
     if check and rc != 0:
         raise subprocess.CalledProcessError(rc, args)
